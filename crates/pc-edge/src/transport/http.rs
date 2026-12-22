@@ -22,7 +22,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use pc_proto_mcp::Message;
-use pc_proto_mcp::NegotiationOutcome;
+use pc_proto_mcp::{NegotiationOutcome, error_code};
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthContext, Authenticator};
@@ -357,6 +357,23 @@ async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
     }
 }
 
+/// The answer to a message the edge refuses. A request expects a JSON-RPC
+/// answer, so it gets a JSON-RPC error carrying its id with HTTP 200, the way
+/// the upstream would answer; an HTTP error status instead ends the whole
+/// session in common MCP clients, so the agent could not act on the refusal.
+/// Notifications and responses expect no answer and get the HTTP status.
+fn refusal(msg: &Message, status: StatusCode, code: i64, message: &str) -> Response {
+    match msg {
+        Message::Request(req) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            pc_proto_mcp::error_response(&req.id, code, message),
+        )
+            .into_response(),
+        Message::Notification(_) | Message::Response(_) => error_response(status, message),
+    }
+}
+
 /// Apply rate limiting, policy authorization, and the circuit breaker. Returns
 /// `Some(response)` if the request is blocked (already audited), `None` to
 /// proceed.
@@ -380,8 +397,10 @@ fn enforce(
             "deny:rate_limited",
         ));
         gw.record_outcome(ctx.tenant.as_str(), Outcome::Denied);
-        return Some(error_response(
+        return Some(refusal(
+            msg,
             StatusCode::TOO_MANY_REQUESTS,
+            error_code::RATE_LIMITED,
             "rate limit exceeded",
         ));
     }
@@ -400,7 +419,12 @@ fn enforce(
                 &format!("deny:{}", explained.reason),
             ));
             gw.record_outcome(ctx.tenant.as_str(), Outcome::Denied);
-            return Some(error_response(StatusCode::FORBIDDEN, "denied by policy"));
+            return Some(refusal(
+                msg,
+                StatusCode::FORBIDDEN,
+                error_code::POLICY_DENIED,
+                "denied by policy",
+            ));
         }
     }
 
@@ -414,8 +438,10 @@ fn enforce(
             "deny:circuit_open",
         ));
         gw.record_outcome(ctx.tenant.as_str(), Outcome::Denied);
-        return Some(error_response(
+        return Some(refusal(
+            msg,
             StatusCode::SERVICE_UNAVAILABLE,
+            error_code::UPSTREAM_UNAVAILABLE,
             "upstream circuit open",
         ));
     }

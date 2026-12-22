@@ -36,6 +36,17 @@ pub async fn start() -> Harness {
 pub async fn start_with(customize: impl FnOnce(Gateway) -> Gateway) -> Harness {
     let echo_addr = spawn_echo().await;
     let echo_url = format!("http://{echo_addr}/mcp");
+    start_against(&echo_url, customize).await
+}
+
+/// Start a gateway in front of `upstream_url`, which need not be listening.
+/// Readiness is checked by connecting, not by sending a request, so nothing
+/// reaches the upstream (or a circuit breaker) before the test does.
+pub async fn start_against(
+    upstream_url: &str,
+    customize: impl FnOnce(Gateway) -> Gateway,
+) -> Harness {
+    let echo_url = upstream_url.to_string();
     let token = "test-token".to_string();
 
     let ctx = AuthContext {
@@ -62,7 +73,7 @@ pub async fn start_with(customize: impl FnOnce(Gateway) -> Gateway) -> Harness {
 
     let client = reqwest::Client::new();
     let gateway_url = format!("http://{bind}/mcp");
-    wait_ready(&client, &gateway_url, &token).await;
+    wait_listening(&gateway_url).await;
 
     Harness {
         gateway_url,

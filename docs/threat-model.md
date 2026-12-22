@@ -134,6 +134,15 @@ There is no unauthenticated path and no `--no-auth` (§5 row #4).
    - *Mitigation*: dev/introspection endpoints compile only under the
      `dev-endpoints` feature and are excluded from release builds. §5 row #4.
 
+8. **Refusals that end the client's session.** A refused request answered with
+   an HTTP error status is a transport failure to common MCP clients, which end
+   the session; the agent never sees why.
+   - *Mitigation*: a refused JSON-RPC request (policy, rate limit, open circuit)
+     is answered with a JSON-RPC error carrying its id (-32001, -32002, -32003)
+     and HTTP 200, so the client keeps its session and the agent can act on the
+     refusal. The upstream is still never called. Verified by
+     `crates/pc-edge/tests/policy.rs`.
+
 ## Residual risks / explicitly out of scope for M0
 
 - No sandboxed execution (M1): do not point M0 at untrusted upstreams you would

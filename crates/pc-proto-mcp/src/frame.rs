@@ -20,6 +20,33 @@ pub enum Id {
     String(String),
 }
 
+/// JSON-RPC error codes the gateway uses when it answers a request itself
+/// instead of relaying it. They sit in the implementation-defined server range
+/// (-32000 to -32099), so a client can tell a gateway refusal from a tool's own
+/// error.
+pub mod error_code {
+    /// The authorization policy denied the call.
+    pub const POLICY_DENIED: i64 = -32001;
+    /// The caller's rate limit is exhausted; retrying later may succeed.
+    pub const RATE_LIMITED: i64 = -32002;
+    /// The upstream is unavailable (circuit open); retrying later may succeed.
+    pub const UPSTREAM_UNAVAILABLE: i64 = -32003;
+}
+
+/// Serialize a JSON-RPC error response to `id`. Used when the gateway refuses
+/// a request: a client expects an answer to every request, and an HTTP error
+/// status instead ends the whole session in common MCP clients.
+#[must_use]
+pub fn error_response(id: &Id, code: i64, message: &str) -> Vec<u8> {
+    // serde_json on a json! value of strings and numbers cannot fail.
+    serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    }))
+    .expect("json value serializes")
+}
+
 /// A method call expecting a response.
 #[derive(Clone, Debug, Serialize)]
 pub struct Request {
@@ -266,5 +293,18 @@ mod tests {
         let m = Message::parse(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
         let Message::Request(req) = m else { panic!() };
         assert_eq!(req.initialize_protocol_version(), None);
+    }
+
+    #[test]
+    fn error_response_echoes_the_id_and_code() {
+        for id in [Id::Number(7), Id::String("abc".into())] {
+            let bytes = error_response(&id, error_code::POLICY_DENIED, "denied by policy");
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["jsonrpc"], "2.0");
+            assert_eq!(v["id"], serde_json::to_value(&id).unwrap());
+            assert_eq!(v["error"]["code"], -32001);
+            assert_eq!(v["error"]["message"], "denied by policy");
+            assert!(matches!(Message::parse(&bytes), Ok(Message::Response(_))));
+        }
     }
 }

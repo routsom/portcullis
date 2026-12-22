@@ -23,6 +23,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **`portcullis secret init|put|list|delete`** to manage the broker's encrypted
   store. Values are read from stdin, never from the command line.
 
+### Changed
+
+- **A refused request now gets a JSON-RPC error, not an HTTP error status.**
+  Policy denials, rate limiting and an open circuit answer a JSON-RPC request
+  with HTTP 200 and an error carrying its id (`-32001` denied by policy,
+  `-32002` rate limited, `-32003` upstream unavailable). Common MCP clients end
+  the whole session on an HTTP error status, so the agent could not see or act
+  on the refusal. Notifications still get `403`/`429`/`503`. Clients that
+  checked for those statuses on requests must read the JSON-RPC error instead.
+
 ### Added - M1–M6
 
 - **Contain (M1)**: an encrypted-at-rest secret **broker** (`pc-broker`) with
