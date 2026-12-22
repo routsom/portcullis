@@ -2,6 +2,7 @@
 //!
 //! `anyhow` is permitted here (CLAUDE.md §11); library crates use typed errors.
 
+mod broker;
 mod catalog;
 mod config;
 mod doctor;
@@ -17,6 +18,7 @@ use tracing_subscriber::EnvFilter;
 use config::PathSource;
 
 const DEFAULT_CONFIG: &str = "portcullis.toml";
+const DEFAULT_BROKER_CONFIG: &str = "broker.toml";
 
 #[derive(Parser)]
 #[command(
@@ -44,6 +46,44 @@ enum Command {
     /// Translate other protocols (OpenAPI) into a capability table.
     #[command(subcommand)]
     Translate(TranslateCmd),
+    /// Run the credential broker: a separate process that holds upstream
+    /// credentials and attaches them to brokered upstream calls.
+    Broker(BrokerArgs),
+    /// Manage the broker's encrypted secret store.
+    #[command(subcommand)]
+    Secret(SecretCmd),
+}
+
+#[derive(clap::Args)]
+struct BrokerArgs {
+    /// Path to the broker TOML config file.
+    #[arg(short, long, default_value = DEFAULT_BROKER_CONFIG)]
+    config: PathBuf,
+    /// Treat unknown config keys as errors.
+    #[arg(long)]
+    strict_config: bool,
+}
+
+#[derive(Subcommand)]
+enum SecretCmd {
+    /// Create an empty store at the path in the broker config.
+    Init(BrokerArgs),
+    /// Store a secret. The value is read from stdin.
+    Put {
+        #[command(flatten)]
+        args: BrokerArgs,
+        /// Secret name.
+        name: String,
+    },
+    /// List secret names (never values).
+    List(BrokerArgs),
+    /// Delete a secret.
+    Delete {
+        #[command(flatten)]
+        args: BrokerArgs,
+        /// Secret name.
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -132,6 +172,25 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             translate::openapi(&file, find.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Broker(args) => broker_cmd(&args),
+        Command::Secret(cmd) => {
+            init_tracing("warn");
+            match cmd {
+                SecretCmd::Init(args) => {
+                    broker::secret_init(&broker::load(&args.config, args.strict_config)?)?;
+                }
+                SecretCmd::Put { args, name } => {
+                    broker::secret_put(&broker::load(&args.config, args.strict_config)?, &name)?;
+                }
+                SecretCmd::List(args) => {
+                    broker::secret_list(&broker::load(&args.config, args.strict_config)?)?;
+                }
+                SecretCmd::Delete { args, name } => {
+                    broker::secret_delete(&broker::load(&args.config, args.strict_config)?, &name)?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -151,6 +210,18 @@ fn serve(args: &ConfigArgs) -> anyhow::Result<ExitCode> {
             .await
             .context("gateway exited with an error")
     })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn broker_cmd(args: &BrokerArgs) -> anyhow::Result<ExitCode> {
+    // Load before starting the runtime so a config error exits cleanly.
+    let config = broker::load(&args.config, args.strict_config)?;
+    init_tracing(&config.telemetry.log_level);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime")?;
+    runtime.block_on(broker::serve(config))?;
     Ok(ExitCode::SUCCESS)
 }
 

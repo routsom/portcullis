@@ -24,7 +24,7 @@ export default defineConfig({
           'security/model', 'security/threat-model', 'security/sandbox',
         ]},
         { label: 'Operations', items: [
-          'operations/policy', 'operations/limits', 'operations/audit', 'operations/metrics', 'operations/ha',
+          'operations/policy', 'operations/credentials', 'operations/limits', 'operations/audit', 'operations/metrics', 'operations/ha',
         ]},
         { label: 'Extending', items: [
           'extending/translation', 'extending/facade', 'extending/plugins',

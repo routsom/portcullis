@@ -172,13 +172,29 @@ async fn upstream_checks(cfg: &GatewayConfig) -> Vec<Check> {
 
     let mut checks = Vec::new();
     for up in &cfg.upstream {
+        // A brokered upstream is checked at the broker's relay endpoint: that
+        // is what the edge talks to. The broker checks its own upstreams.
+        let (target, via) = match (&up.url, &cfg.broker) {
+            (Some(url), _) => (url.clone(), ""),
+            (None, Some(b)) => (
+                format!("{}/relay/{}", b.url.trim_end_matches('/'), up.name),
+                " via broker",
+            ),
+            (None, None) => {
+                checks.push(Check::fail(
+                    "upstream",
+                    format!("{} is brokered but no [broker] is configured", up.name),
+                ));
+                continue;
+            }
+        };
         // A reachable MCP endpoint need not answer GET with 200; any HTTP
         // response proves connectivity. Also sample the Date header for skew.
-        match client.get(&up.url).send().await {
+        match client.get(&target).send().await {
             Ok(resp) => {
                 checks.push(Check::ok(
                     "upstream",
-                    format!("{} reachable ({})", up.name, resp.status()),
+                    format!("{}{via} reachable ({})", up.name, resp.status()),
                 ));
                 if let Some(skew) = clock_skew(&resp) {
                     let check = if skew > Duration::from_secs(5) {
@@ -194,7 +210,7 @@ async fn upstream_checks(cfg: &GatewayConfig) -> Vec<Check> {
             }
             Err(_) => checks.push(Check::warn(
                 "upstream",
-                format!("{} not reachable at {}", up.name, up.url),
+                format!("{}{via} not reachable at {target}", up.name),
             )),
         }
     }

@@ -31,7 +31,7 @@ use crate::gateway::{self, Gateway};
 use crate::metrics::Outcome;
 use crate::security::{RequestHeaders, SecurityPolicy};
 use crate::session::SessionClaims;
-use crate::upstream::{SESSION_HEADER, upstream_session_id};
+use crate::upstream::{SESSION_HEADER, broker_error, upstream_session_id};
 
 use super::Transport;
 
@@ -202,6 +202,23 @@ fn resume_session(
     }
 }
 
+/// Decide whether an upstream response may be relayed, and if so with which
+/// client session header. `Err` names why not: the broker refused the call
+/// itself (its status must not reach the client as the upstream's), or the
+/// upstream sent a session id the edge will not carry.
+fn accept_response(
+    state: &AppState,
+    ctx: &AuthContext,
+    resp: &reqwest::Response,
+    prior: Option<&SessionClaims>,
+    negotiated: Option<&NegotiationOutcome>,
+) -> std::result::Result<Option<HeaderValue>, &'static str> {
+    if state.gateway.upstreams().is_brokered(&ctx.upstream) && broker_error(resp).is_some() {
+        return Err("broker refused the call");
+    }
+    client_session(state, ctx, resp, prior, negotiated).map_err(|()| "invalid upstream session id")
+}
+
 /// The `Mcp-Session-Id` to hand the client for this response: a fresh signed
 /// token when the upstream named a session, `None` when it did not. `Err` means
 /// the upstream sent a session id the edge will not carry; it is not relayed.
@@ -301,13 +318,15 @@ async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
         .await
     {
         Ok(resp) => {
-            let Ok(session_header) =
-                client_session(&state, &ctx, &resp, session.as_ref(), negotiated.as_ref())
-            else {
-                warn!(upstream = %ctx.upstream, "upstream sent an invalid session id");
-                upstream_failed(gw, &ctx, &request_id, cap_ref, &method);
-                return error_response(StatusCode::BAD_GATEWAY, "invalid upstream session");
-            };
+            let session_header =
+                match accept_response(&state, &ctx, &resp, session.as_ref(), negotiated.as_ref()) {
+                    Ok(h) => h,
+                    Err(reason) => {
+                        warn!(upstream = %ctx.upstream, reason, "upstream response refused");
+                        upstream_failed(gw, &ctx, &request_id, cap_ref, &method);
+                        return error_response(StatusCode::BAD_GATEWAY, "upstream error");
+                    }
+                };
             // Treat upstream 5xx as a breaker failure signal.
             let success = !resp.status().is_server_error();
             gw.breaker_record(&ctx.upstream, success);
@@ -452,6 +471,12 @@ async fn terminate(State(state): State<AppState>, headers: HeaderMap) -> Respons
         .terminate(&ctx.upstream, upstream_session)
         .await
     {
+        Ok(resp) if gw.upstreams().is_brokered(&ctx.upstream) && broker_error(&resp).is_some() => {
+            warn!(upstream = %ctx.upstream, "broker refused the session termination");
+            audit("deny:upstream_error");
+            gw.record_outcome(ctx.tenant.as_str(), Outcome::UpstreamError);
+            error_response(StatusCode::BAD_GATEWAY, "upstream error")
+        }
         Ok(resp) => {
             audit("allow");
             let status =

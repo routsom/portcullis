@@ -18,6 +18,8 @@ path = "src/main.rs"
 [dependencies]
 pc-core = { workspace = true }
 pc-edge = { workspace = true }
+pc-broker = { workspace = true }
+zeroize = { workspace = true }
 pc-proto-mcp = { workspace = true }
 pc-catalog = { workspace = true }
 pc-proto-openapi = { workspace = true }

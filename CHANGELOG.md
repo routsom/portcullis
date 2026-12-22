@@ -9,6 +9,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **Brokered upstreams.** An upstream that needs a credential is marked
+  `brokered = true` in `portcullis.toml` and reached through the new
+  `portcullis broker` process, which owns its URL and credential and attaches
+  the credential itself. The edge never holds an upstream credential. Credential
+  kinds: `static` (a header from a stored secret) and `oauth_refresh` (OAuth
+  refresh tokens, exchanged for access tokens, with rotated refresh tokens
+  written back to the store). Configure with `examples/broker.toml`; see
+  `docs/adr/0006`. The broker binds loopback only and checks every credential
+  URL against its egress allowlist at startup.
+- **`portcullis secret init|put|list|delete`** to manage the broker's encrypted
+  store. Values are read from stdin, never from the command line.
+
 ### Added - M1–M6
 
 - **Contain (M1)**: an encrypted-at-rest secret **broker** (`pc-broker`) with

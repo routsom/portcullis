@@ -8,8 +8,11 @@ this model.
 
 ## Assets
 
-- Upstream credentials (not present in M0: the edge brokers none yet - Directive
-  #2; the broker arrives in M1).
+- Upstream credentials. Held only by the broker process, in its encrypted store
+  and (for OAuth access tokens) its memory. Never in the edge (Directive #2,
+  ADR-0006).
+- The broker key, shared by the edge and the broker. It lets its holder ask the
+  broker to call a brokered upstream; it is not an upstream credential.
 - The session signing key.
 - The authorization decision path and its integrity.
 - The audit trail (plain structured tracing in M0; hash-chained in M2).
@@ -17,7 +20,10 @@ this model.
 ## Trust boundaries
 
 ```
- client ── (untrusted) ──> edge ── (trusted intra-process) ──> upstream (HTTP)
+ client ── (untrusted) ──> edge ──────────────────────────────> upstream (HTTP)
+                            │  brokered upstreams only
+                            └── loopback, broker key ──> broker ──> upstream
+                                                    (attaches the credential)
 ```
 
 - **Client → edge**: fully untrusted. Every byte is attacker-influenceable: the
@@ -25,6 +31,12 @@ this model.
 - **Edge → upstream**: the edge initiates an outbound HTTP call to a configured
   URL. Upstream *responses* are untrusted data and are relayed, never
   interpreted as instructions (Directive #6).
+- **Edge → broker**: loopback HTTP, authenticated with the shared broker key
+  (constant-time compare). The broker trusts the edge only to name a brokered
+  upstream and supply the frame; it owns the URL and the credential.
+- **Broker → upstream / token endpoint**: only URLs in the broker's config, each
+  checked against its fail-closed egress allowlist at startup. Responses are
+  untrusted data; only status, `Content-Type` and `Mcp-Session-Id` go back.
 
 ## Principals and entry points (M0)
 
@@ -32,6 +44,7 @@ this model.
 |------------------------|------------------------------|-------|
 | HTTP `POST {path}`     | mandatory bearer (PAT)       | Origin/Host/Sec-Fetch-Site checked first. |
 | HTTP `DELETE {path}`   | mandatory bearer (PAT)       | Ends the caller's own upstream session; same checks as `POST`. |
+| broker `POST`/`DELETE /relay/{upstream}` | broker key | Loopback only; the broker refuses any other bind address. |
 | stdio                  | configured principal binding | Local pipe; bound to an explicit principal, not anonymous. |
 
 There is no unauthenticated path and no `--no-auth` (§5 row #4).
@@ -51,9 +64,31 @@ There is no unauthenticated path and no `--no-auth` (§5 row #4).
      enforced by `xtask deny-imports`. Directive #1, §5 row #5.
 
 3. **Credential theft from the gateway process.**
-   - *M0 posture*: the edge holds no upstream credentials. It forwards the
-     client's frame to a configured URL. The broker (M1) will inject credentials
-     at the transport boundary, unreadable from tool-output paths.
+   - *Mitigation*: the edge holds no upstream credentials. A brokered upstream's
+     calls go to the broker process, which attaches the credential and calls
+     the upstream itself (ADR-0006). A compromised edge can ask the broker to
+     make calls it could already make, but cannot read the credential or send
+     it elsewhere: the broker owns the URL, does not follow redirects, and
+     relays back only status, `Content-Type` and `Mcp-Session-Id`. Verified by
+     `crates/pc-broker/tests/relay.rs` and `crates/pc-edge/tests/brokered.rs`.
+   - *Broker key*: a holder of the broker key can use the broker as the edge
+     does. It is read from the environment by both processes, never logged,
+     and never sent beyond loopback (the edge refuses a non-loopback broker
+     URL, the broker a non-loopback bind).
+   - *Rotating refresh tokens*: the broker writes each rotated refresh token to
+     the store (0600, synced before the rename) before using the new access
+     token, and keeps it in memory if the write fails. One broker process per
+     rotating credential; two would retire each other's tokens.
+   - *Residual*: the link has no TLS. On loopback that matters only to an
+     attacker who can already read loopback traffic (root on the host). mTLS is
+     required before the broker may run on another host (a superseding ADR).
+
+3a. **Broker statuses mistaken for upstream answers.** A bad broker key or an
+    unavailable credential is the gateway's failure, not the client's.
+   - *Mitigation*: the broker marks responses it produced itself
+     (`x-portcullis-broker-error`); for a brokered upstream the edge turns
+     those into 502 and counts a breaker failure. Verified by
+     `crates/pc-edge/tests/brokered.rs`.
 
 4. **Token leakage via timing or logs.**
    - *Mitigation*: bearer tokens are compared in constant time

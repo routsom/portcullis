@@ -1072,6 +1072,7 @@ name = "pc-broker"
 version = "0.0.0"
 dependencies = [
  "argon2",
+ "axum",
  "chacha20poly1305",
  "getrandom 0.2.17",
  "hex",
@@ -1079,12 +1080,15 @@ dependencies = [
  "ipnet",
  "pc-core",
  "proptest",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tempfile",
  "thiserror",
+ "tokio",
+ "toml",
  "tracing",
  "zeroize",
 ]
@@ -1107,6 +1111,7 @@ dependencies = [
  "anyhow",
  "clap",
  "httpdate",
+ "pc-broker",
  "pc-catalog",
  "pc-core",
  "pc-edge",
@@ -1121,6 +1126,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -1154,6 +1160,7 @@ dependencies = [
  "hex",
  "hmac",
  "pc-audit",
+ "pc-broker",
  "pc-core",
  "pc-policy",
  "pc-proto-mcp",
@@ -1166,6 +1173,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,0 +1,51 @@
+# portcullis broker example configuration (ADR-0006).
+#
+# The broker is a separate process that holds upstream credentials. The edge
+# sends calls for brokered upstreams here; the broker attaches the credential
+# and calls the upstream. The edge never sees a credential value.
+#
+#   export PORTCULLIS_STORE_PASSPHRASE=...      # unlocks the secret store
+#   export PORTCULLIS_BROKER_KEY=$(openssl rand -hex 32)   # shared with the edge
+#   portcullis secret init --config examples/broker.toml
+#   printf %s "$GITHUB_PAT" | portcullis secret put --config examples/broker.toml github_pat
+#   portcullis broker --config examples/broker.toml
+#
+# This file is validated in CI so it never rots (CLAUDE.md §9).
+
+# Loopback only: the edge-to-broker link has no TLS yet, so the broker refuses
+# any other address.
+[server]
+bind = "127.0.0.1:8090"
+key_env = "PORTCULLIS_BROKER_KEY"
+
+# Encrypted at rest (ADR-0004). Secret values never appear in this file.
+[store]
+path = "portcullis-secrets.pcs"
+passphrase_env = "PORTCULLIS_STORE_PASSPHRASE"
+
+# Every URL a credential can be sent to must match a rule. Fail-closed, and
+# cloud metadata addresses are refused whatever the rules say.
+[egress]
+allow = ["api.githubcopilot.com", "auth.example.com", "mcp.example.com"]
+
+# A static credential: a header whose value is a stored secret.
+[[upstream]]
+name = "github"
+url = "https://api.githubcopilot.com/mcp/"
+credential = { kind = "static", header = "authorization", secret = "github_pat", prefix = "Bearer " }
+
+# An OAuth 2 refresh token. The broker exchanges it for short-lived access
+# tokens and writes each rotated refresh token back to the store. Serve a
+# rotating credential from one broker process only (ADR-0006).
+[[upstream]]
+name = "example"
+url = "https://mcp.example.com/mcp"
+[upstream.credential]
+kind = "oauth_refresh"
+token_url = "https://auth.example.com/oauth2/token"
+client_id = "portcullis-broker"
+refresh_secret = "example_refresh_token"
+resource = "https://mcp.example.com/mcp"
+
+[telemetry]
+log_level = "info"

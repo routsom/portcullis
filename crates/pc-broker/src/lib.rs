@@ -6,13 +6,24 @@
 //! the broker injects credentials at the transport boundary of the *edge's*
 //! upstream request, where tool output cannot read them.
 //!
+//! The broker runs as its own process (`portcullis broker`) and sits in the
+//! request path of brokered upstreams: the edge sends it the upstream call, and
+//! the broker attaches the credential and sends it on. The edge never holds a
+//! credential value (ADR-0006).
+//!
 //! Responsibilities:
 //! - [`secret`] - encrypted-at-rest secret storage ([`SecretStore`]).
 //! - [`token`] - short-lived scoped credential tokens ([`TokenMinter`]).
 //! - [`egress`] - fail-closed outbound allowlisting with IMDS blackhole.
+//! - [`oauth`] - OAuth refresh-token credentials with rotation.
+//! - [`relay`] - the relay API the edge calls, and its configuration
+//!   ([`config`]).
 
+pub mod config;
 pub mod egress;
 pub mod error;
+pub mod oauth;
+pub mod relay;
 pub mod secret;
 pub mod token;
 
@@ -119,6 +130,17 @@ impl Broker {
         now_unix: u64,
     ) -> std::result::Result<TokenClaims, TokenError> {
         self.minter.verify(token, now_unix)
+    }
+
+    /// Read a secret. Crate-internal: only credential sources call it, and
+    /// only to build an upstream request.
+    pub(crate) fn secret(&self, name: &str) -> Result<SecretValue> {
+        self.store.get(name)
+    }
+
+    /// Replace a secret, e.g. with a rotated refresh token.
+    pub(crate) fn replace_secret(&self, name: &str, value: SecretValue) -> Result<()> {
+        self.store.put(name, value)
     }
 
     fn injection_upstreams(&self) -> Vec<&str> {

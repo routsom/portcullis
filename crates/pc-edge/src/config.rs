@@ -23,6 +23,10 @@ pub struct GatewayConfig {
     pub session: SessionConfig,
     #[serde(default)]
     pub upstream: Vec<UpstreamConfig>,
+    /// The broker process that holds credentials for brokered upstreams
+    /// (ADR-0006). Absent means no upstream may be brokered.
+    #[serde(default)]
+    pub broker: Option<BrokerLinkConfig>,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
     /// Authorization policy (M2). Absent means allow-all once authenticated.
@@ -166,11 +170,53 @@ pub struct SessionConfig {
 /// A named upstream MCP server. In M0 the edge connects over HTTP only (it
 /// cannot spawn a stdio server - Directive #1); stdio upstreams arrive with the
 /// runner in M1. See `docs/adr/0003-m0-upstream-over-http.md`.
+///
+/// An upstream that needs a credential is `brokered`: the edge sends its calls
+/// to the broker, which owns the upstream's URL and credential and attaches
+/// the credential itself, so the edge never holds it (Directive #2,
+/// ADR-0006). A brokered upstream therefore has no `url` here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpstreamConfig {
     pub name: String,
     /// Full URL of the upstream MCP endpoint, e.g. `http://127.0.0.1:9090/mcp`.
+    /// Required unless `brokered`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Route this upstream's calls through the broker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub brokered: bool,
+}
+
+impl UpstreamConfig {
+    /// An upstream the edge calls directly, with no credential.
+    #[must_use]
+    pub fn direct(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            url: Some(url.into()),
+            brokered: false,
+        }
+    }
+
+    /// An upstream reached through the broker.
+    #[must_use]
+    pub fn brokered(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            url: None,
+            brokered: true,
+        }
+    }
+}
+
+/// How the edge reaches the broker. The link is loopback HTTP authenticated
+/// with a shared key until edge-to-broker mTLS exists (ADR-0006).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrokerLinkConfig {
+    /// Base URL of the broker, e.g. `http://127.0.0.1:8090`. Must be loopback.
     pub url: String,
+    /// Env var holding the shared edge-to-broker key.
+    pub key_env: String,
 }
 
 /// Observability. On by default, local export only (Directive #8).

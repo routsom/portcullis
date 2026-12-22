@@ -190,10 +190,11 @@ fn gateway_config(bind: &str, upstream_url: &str) -> GatewayConfig {
             }],
         },
         session: pc_edge::config::SessionConfig::default(),
-        upstream: vec![UpstreamConfig {
-            name: "echo".to_string(),
-            url: upstream_url.to_string(),
-        }],
+        upstream: vec![UpstreamConfig::direct(
+            "echo".to_string(),
+            upstream_url.to_string(),
+        )],
+        broker: None,
         telemetry: pc_edge::config::TelemetryConfig::default(),
         policy: None,
         rate_limit: None,

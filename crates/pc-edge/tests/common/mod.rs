@@ -46,11 +46,9 @@ pub async fn start_with(customize: impl FnOnce(Gateway) -> Gateway) -> Harness {
         attributes: std::collections::BTreeMap::new(),
     };
     let auth = Authenticator::with_static_context(&token, ctx);
-    let upstreams = UpstreamPool::from_config(&[UpstreamConfig {
-        name: "echo".to_string(),
-        url: echo_url.clone(),
-    }])
-    .unwrap();
+    let upstreams =
+        UpstreamPool::from_config(&[UpstreamConfig::direct("echo".to_string(), echo_url.clone())])
+            .unwrap();
     let gateway = customize(Gateway::new(auth, upstreams, SessionSigner::ephemeral()));
 
     let gw_addr = reserve_port().await;
@@ -91,10 +89,10 @@ pub async fn start_cluster(nodes: usize, session_key: &[u8]) -> Vec<Harness> {
             attributes: std::collections::BTreeMap::new(),
         };
         let auth = Authenticator::with_static_context(&token, ctx);
-        let upstreams = UpstreamPool::from_config(&[UpstreamConfig {
-            name: "echo".to_string(),
-            url: echo_url.clone(),
-        }])
+        let upstreams = UpstreamPool::from_config(&[UpstreamConfig::direct(
+            "echo".to_string(),
+            echo_url.clone(),
+        )])
         .unwrap();
         // Every node shares the same signing key, so a session token minted by
         // one node verifies on any other.
@@ -307,10 +305,10 @@ pub async fn start_node(upstream_url: &str, principal: &str, session_key: &[u8])
         attributes: std::collections::BTreeMap::new(),
     };
     let auth = Authenticator::with_static_context(&token, ctx);
-    let upstreams = UpstreamPool::from_config(&[UpstreamConfig {
-        name: "up".to_string(),
-        url: upstream_url.to_string(),
-    }])
+    let upstreams = UpstreamPool::from_config(&[UpstreamConfig::direct(
+        "up".to_string(),
+        upstream_url.to_string(),
+    )])
     .unwrap();
     let gateway = Gateway::new(
         auth,
