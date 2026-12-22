@@ -19,7 +19,7 @@ this model.
 
 ## Trust boundaries
 
-```
+```text
  client ── (untrusted) ──> edge ──────────────────────────────> upstream (HTTP)
                             │  brokered upstreams only
                             └── loopback, broker key ──> broker ──> upstream
@@ -40,12 +40,12 @@ this model.
 
 ## Principals and entry points (M0)
 
-| Entry point            | Auth                         | Notes |
-|------------------------|------------------------------|-------|
-| HTTP `POST {path}`     | mandatory bearer (PAT)       | Origin/Host/Sec-Fetch-Site checked first. |
-| HTTP `DELETE {path}`   | mandatory bearer (PAT)       | Ends the caller's own upstream session; same checks as `POST`. |
-| broker `POST`/`DELETE /relay/{upstream}` | broker key | Loopback only; the broker refuses any other bind address. |
-| stdio                  | configured principal binding | Local pipe; bound to an explicit principal, not anonymous. |
+| Entry point                              | Auth                         | Notes                                                          |
+| ---------------------------------------- | ---------------------------- | -------------------------------------------------------------- |
+| HTTP `POST {path}`                       | mandatory bearer (PAT)       | Origin/Host/Sec-Fetch-Site checked first.                      |
+| HTTP `DELETE {path}`                     | mandatory bearer (PAT)       | Ends the caller's own upstream session; same checks as `POST`. |
+| broker `POST`/`DELETE /relay/{upstream}` | broker key                   | Loopback only; the broker refuses any other bind address.      |
+| stdio                                    | configured principal binding | Local pipe; bound to an explicit principal, not anonymous.     |
 
 There is no unauthenticated path and no `--no-auth` (§5 row #4).
 
@@ -83,25 +83,25 @@ There is no unauthenticated path and no `--no-auth` (§5 row #4).
      attacker who can already read loopback traffic (root on the host). mTLS is
      required before the broker may run on another host (a superseding ADR).
 
-3a. **Broker statuses mistaken for upstream answers.** A bad broker key or an
+4. **Broker statuses mistaken for upstream answers.** A bad broker key or an
     unavailable credential is the gateway's failure, not the client's.
    - *Mitigation*: the broker marks responses it produced itself
      (`x-portcullis-broker-error`); for a brokered upstream the edge turns
      those into 502 and counts a breaker failure. Verified by
      `crates/pc-edge/tests/brokered.rs`.
 
-4. **Token leakage via timing or logs.**
+5. **Token leakage via timing or logs.**
    - *Mitigation*: bearer tokens are compared in constant time
      (`subtle::ConstantTimeEq`); error messages never include token values;
      logging uses structured fields, never interpolated user data.
 
-5. **Session pinning / forged session tokens.**
+6. **Session pinning / forged session tokens.**
    - *Mitigation*: session tokens are HMAC-signed and verified in constant time;
      tampering or a wrong key is rejected. Tokens carry no secret, so signing
      (integrity) suffices in M0; an AEAD is the upgrade path if sensitive data is
      ever added. Verified by `crates/pc-edge/src/session.rs` tests.
 
-5a. **Upstream session hijack or swap through the edge.** A stateful upstream
+7. **Upstream session hijack or swap through the edge.** A stateful upstream
     names a session in `Mcp-Session-Id`. A client that could choose the value
     the edge forwards could ride another principal's upstream session.
    - *Mitigation*: the client never supplies the upstream id. The edge carries
@@ -123,25 +123,25 @@ There is no unauthenticated path and no `--no-auth` (§5 row #4).
      a session relies on the upstream forgetting it; a token for a session the
      upstream has ended gets the upstream's own 404.
 
-6. **Malformed/oversized frames.**
+8. **Malformed/oversized frames.**
    - *Mitigation*: parsing never panics on arbitrary input (property-tested in
      `crates/pc-proto-mcp/tests/parse_fuzz.rs`); a bad frame yields a typed 400.
    - *Gap (tracked for M2)*: request/response **size caps** and rate limiting are
      not yet enforced (§5 row #11). Until then, deploy behind a reverse proxy
      that bounds body size if exposed beyond localhost.
 
-7. **Information disclosure via debug endpoints.**
+9. **Information disclosure via debug endpoints.**
    - *Mitigation*: dev/introspection endpoints compile only under the
      `dev-endpoints` feature and are excluded from release builds. §5 row #4.
 
-8. **Refusals that end the client's session.** A refused request answered with
-   an HTTP error status is a transport failure to common MCP clients, which end
-   the session; the agent never sees why.
-   - *Mitigation*: a refused JSON-RPC request (policy, rate limit, open circuit)
-     is answered with a JSON-RPC error carrying its id (-32001, -32002, -32003)
-     and HTTP 200, so the client keeps its session and the agent can act on the
-     refusal. The upstream is still never called. Verified by
-     `crates/pc-edge/tests/policy.rs`.
+10. **Refusals that end the client's session.** A refused request answered with
+    an HTTP error status is a transport failure to common MCP clients, which end
+    the session; the agent never sees why.
+    - *Mitigation*: a refused JSON-RPC request (policy, rate limit, open circuit)
+      is answered with a JSON-RPC error carrying its id (-32001, -32002, -32003)
+      and HTTP 200, so the client keeps its session and the agent can act on the
+      refusal. The upstream is still never called. Verified by
+      `crates/pc-edge/tests/policy.rs`.
 
 ## Residual risks / explicitly out of scope for M0
 

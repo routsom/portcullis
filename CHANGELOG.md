@@ -22,6 +22,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   URL against its egress allowlist at startup.
 - **`portcullis secret init|put|list|delete`** to manage the broker's encrypted
   store. Values are read from stdin, never from the command line.
+- **Stateful upstreams.** An upstream's `Mcp-Session-Id` is now carried inside
+  the edge's signed session token, bound to tenant, principal and upstream, so
+  servers that keep sessions work behind portcullis on any node. A forged or
+  foreign session token gets `404`. `DELETE` on the MCP path ends the caller's
+  own upstream session.
 
 ### Changed
 
@@ -33,6 +38,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   on the refusal. Notifications still get `403`/`429`/`503`. Clients that
   checked for those statuses on requests must read the JSON-RPC error instead.
 
+### Fixed
+
+- The broker's secret store is synced to disk before it is renamed into place
+  and is created owner-only (`0600`). Before, a crash could lose the last write,
+  which for a rotated refresh token is the only valid copy.
+- `cargo deny` passes again: `serde_json`, `tokio` and `url` updated past
+  RUSTSEC-2026-0649, -0650, -0659, -0386 and -0592.
+
 ### Added - M1–M6
 
 - **Contain (M1)**: an encrypted-at-rest secret **broker** (`pc-broker`) with
@@ -40,9 +53,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   / wildcard / CIDR) with an **unconditional IMDS blackhole**; and a **Linux
   sandbox** (`pc-runner`: user/mount/net namespaces, seccomp, landlock, read-only
   root, no-new-privileges). The sandbox is Linux-only and **verified in CI**, not
-  on non-Linux hosts; on those it fails closed. See `docs/adr/0004`, `docs/adr/0005`.
-- **Decide (M2)**: a fail-closed **RBAC/ABAC policy engine** (`pc-policy`) with a
-  decision cache; **rate limiting** (429) and per-upstream **circuit breakers**
+  on non-Linux hosts; on those it fails closed. See `docs/adr/0004`,
+  `docs/adr/0005`.
+- **Decide (M2)**: a fail-closed **RBAC/ABAC policy engine** (`pc-policy`) with
+  a decision cache; **rate limiting** (429) and per-upstream **circuit breakers**
   (503); and an append-only, hash-chained, optionally-signed **audit log**
   (`pc-audit`). All enforced in the live request path (`deny → 403/429/503`), with
   the passthrough fast path preserved.
@@ -57,8 +71,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   HA** — stateless session tokens verify on any node sharing the key.
 - **Endure (M6)**: a frozen **WIT plugin ABI** (`wit/portcullis.wit`) and an MCP
   **conformance suite** (`pc-conformance`, `just conformance`).
-- **Docs**: an mdBook documentation site under `docs/book`, a token report, and a
-  GitHub Actions CI workflow (Linux + macOS).
+- **Docs**: an mdBook documentation site under `docs/book`, a token report, and
+  a GitHub Actions CI workflow (Linux + macOS).
 
 ### Deferred (tracked)
 
