@@ -240,10 +240,29 @@ impl EncryptedFileStore {
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ciphertext);
 
-        // Atomic replace: write a temp file next to the target, then rename.
+        // Atomic replace: write a temp file next to the target, flush it to
+        // disk, then rename. Without the flush a crash can leave the rename
+        // pointing at data that never reached the disk; for a rotated refresh
+        // token that means the only valid copy is lost.
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &out)?;
+        {
+            use std::io::Write;
+            let mut file = owner_only().open(&tmp)?;
+            file.write_all(&out)?;
+            file.sync_all()?;
+        }
         std::fs::rename(&tmp, &self.path)?;
+        // Make the rename itself durable. Directories cannot be opened for
+        // syncing on every platform; where they can, do it.
+        if let Some(dir) = self.path.parent()
+            && let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            })
+        {
+            let _ = d.sync_all();
+        }
         Ok(())
     }
 
@@ -295,6 +314,19 @@ impl SecretStore for EncryptedFileStore {
             .cloned()
             .collect())
     }
+}
+
+/// Options for creating the sealed store file: readable and writable by the
+/// owner only. The content is ciphertext, but nothing else needs to read it.
+fn owner_only() -> std::fs::OpenOptions {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts
 }
 
 fn derive_key(
@@ -379,5 +411,17 @@ mod tests {
         let path = dir.path().join("secrets.pcb");
         EncryptedFileStore::create(&path, "pw").unwrap();
         assert!(EncryptedFileStore::create(&path, "pw").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.pcs");
+        let store = EncryptedFileStore::create(&path, "pw").unwrap();
+        store.put("k", Zeroizing::new("v".into())).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
