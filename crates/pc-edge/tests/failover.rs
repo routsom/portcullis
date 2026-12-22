@@ -15,6 +15,7 @@ fn claims() -> SessionClaims {
         upstream: "echo".into(),
         protocol: "2026-07-28".into(),
         cursor: String::new(),
+        upstream_session: None,
     }
 }
 

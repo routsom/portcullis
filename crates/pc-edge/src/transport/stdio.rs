@@ -6,6 +6,11 @@
 //! not an anonymous bypass (CLAUDE.md §5 row #4). Responses are buffered per
 //! line here because the stdio framing is itself line-oriented; the HTTP
 //! transport is the streaming path.
+//!
+//! A stdio pipe is one client for the life of the process, so when the
+//! upstream keeps a session the edge holds its id in a local variable and sends
+//! it with every later frame. No signed token is needed: the id never leaves
+//! this process, and a pipe cannot move to another node.
 
 use pc_proto_mcp::Message;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -14,6 +19,7 @@ use tracing::{debug, info, warn};
 use crate::auth::AuthContext;
 use crate::error::Result;
 use crate::gateway::Gateway;
+use crate::upstream::upstream_session_id;
 
 use super::Transport;
 
@@ -42,6 +48,8 @@ impl Transport for StdioTransport {
             "stdio transport ready"
         );
 
+        // The upstream's session id, once it names one.
+        let mut upstream_session: Option<String> = None;
         while let Some(line) = lines.next_line().await? {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -64,20 +72,38 @@ impl Transport for StdioTransport {
             // stdio expects compact single-line JSON responses.
             match gateway
                 .upstreams()
-                .forward(&self.ctx.upstream, bytes, Some("application/json"))
+                .forward(
+                    &self.ctx.upstream,
+                    bytes,
+                    Some("application/json"),
+                    upstream_session.as_deref(),
+                )
                 .await
             {
-                Ok(resp) => match resp.bytes().await {
-                    Ok(body) => {
-                        stdout.write_all(&body).await?;
-                        stdout.write_all(b"\n").await?;
-                        stdout.flush().await?;
+                Ok(resp) => match upstream_session_id(&resp) {
+                    Ok(Some(id)) => {
+                        upstream_session = Some(id);
+                        write_body(resp, &mut stdout).await?;
                     }
-                    Err(e) => warn!(error = %e, "failed reading upstream response"),
+                    Ok(None) => write_body(resp, &mut stdout).await?,
+                    Err(e) => warn!(error = %e, "dropping upstream response"),
                 },
                 Err(e) => warn!(error = %e, "upstream request failed"),
             }
         }
         Ok(())
     }
+}
+
+/// Write one upstream response to stdout as a single line.
+async fn write_body(resp: reqwest::Response, stdout: &mut tokio::io::Stdout) -> Result<()> {
+    match resp.bytes().await {
+        Ok(body) => {
+            stdout.write_all(&body).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
+        }
+        Err(e) => warn!(error = %e, "failed reading upstream response"),
+    }
+    Ok(())
 }

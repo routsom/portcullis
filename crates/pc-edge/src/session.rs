@@ -6,9 +6,18 @@
 //! holding the shared signing key can serve any request - no session affinity,
 //! no shared session store (Directive #7).
 //!
-//! The token contains no secret, so HMAC signing (integrity) is sufficient in
-//! M0; if sensitive data is ever placed in it, switch to an AEAD. The wire form
-//! is `hex(payload).hex(tag)`.
+//! When the upstream runs its own session (an MCP `Mcp-Session-Id`), the edge
+//! carries that id *inside* this token instead of handing it to the client raw.
+//! The client therefore cannot pick or swap the upstream session: the id is
+//! covered by the signature and bound to the tenant, principal, and upstream
+//! that opened it, and a node that has never seen the session can still
+//! reattach it.
+//!
+//! The token contains no secret, so HMAC signing (integrity) is sufficient. An
+//! upstream session id is a routing handle, not a credential: the upstream
+//! still authenticates every request on its own, with the credential the broker
+//! injects. If a secret is ever placed in the token, switch to an AEAD. The
+//! wire form is `hex(payload).hex(tag)`.
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -31,6 +40,22 @@ pub struct SessionClaims {
     /// Opaque resumption cursor (empty until streaming resumption is used).
     #[serde(default)]
     pub cursor: String,
+    /// The upstream's own session id, if it issued one. Absent means the
+    /// upstream is stateless, which is also what a token minted before this
+    /// field existed means, so the default is a faithful reading of old tokens.
+    /// Skipped when absent so those tokens keep their exact wire form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_session: Option<String>,
+}
+
+impl SessionClaims {
+    /// Whether this session was opened by the same tenant and principal for the
+    /// same upstream. A valid signature alone is not enough: a token issued to
+    /// one principal must not let another principal resume its session.
+    #[must_use]
+    pub fn is_bound_to(&self, tenant: &str, principal: &str, upstream: &str) -> bool {
+        self.tenant == tenant && self.principal == principal && self.upstream == upstream
+    }
 }
 
 /// Signs and verifies session tokens with a shared HMAC key.
@@ -112,6 +137,7 @@ mod tests {
             upstream: "default".into(),
             protocol: "2026-07-28".into(),
             cursor: String::new(),
+            upstream_session: None,
         }
     }
 
@@ -138,6 +164,45 @@ mod tests {
         let b = SessionSigner::from_key(*b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         let token = a.mint(&claims());
         assert_eq!(b.verify(&token), Err(InvalidToken));
+    }
+
+    #[test]
+    fn upstream_session_roundtrips_and_is_signed() {
+        let s = SessionSigner::from_key(*b"0123456789abcdef0123456789abcdef");
+        let mut c = claims();
+        c.upstream_session = Some("abc123".into());
+        let token = s.mint(&c);
+        assert_eq!(s.verify(&token).unwrap(), c);
+
+        // Swapping the upstream session id invalidates the signature.
+        let mut forged = c.clone();
+        forged.upstream_session = Some("someone-elses".into());
+        let (_, tag) = token.split_once('.').unwrap();
+        let swapped = format!(
+            "{}.{tag}",
+            hex::encode(serde_json::to_vec(&forged).unwrap())
+        );
+        assert_eq!(s.verify(&swapped), Err(InvalidToken));
+    }
+
+    #[test]
+    fn token_without_upstream_session_keeps_its_wire_form() {
+        // Tokens minted before `upstream_session` existed must still verify and
+        // must read as "no upstream session".
+        let s = SessionSigner::from_key(*b"0123456789abcdef0123456789abcdef");
+        let legacy = br#"{"tenant":"acme","principal":"bot","upstream":"default","protocol":"2026-07-28","cursor":""}"#;
+        assert_eq!(serde_json::to_vec(&claims()).unwrap(), legacy.to_vec());
+        let token = format!("{}.{}", hex::encode(legacy), hex::encode(s.tag(legacy)));
+        assert_eq!(s.verify(&token).unwrap().upstream_session, None);
+    }
+
+    #[test]
+    fn is_bound_to_requires_tenant_principal_and_upstream() {
+        let c = claims();
+        assert!(c.is_bound_to("acme", "bot", "default"));
+        assert!(!c.is_bound_to("other", "bot", "default"));
+        assert!(!c.is_bound_to("acme", "intruder", "default"));
+        assert!(!c.is_bound_to("acme", "bot", "elsewhere"));
     }
 
     #[test]

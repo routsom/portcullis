@@ -192,3 +192,159 @@ async fn reserve_port() -> SocketAddr {
     drop(listener);
     addr
 }
+
+/// A stateful MCP upstream, like a Streamable HTTP server that keeps sessions:
+/// `initialize` opens a session and names it in `Mcp-Session-Id`; every later
+/// request must carry a live id (400 if missing, 404 if unknown); `DELETE`
+/// ends one. Responses echo the session id the upstream received, so tests can
+/// prove what crossed the edge.
+#[derive(Clone, Default)]
+pub struct StatefulUpstream {
+    sessions: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Requests that reached the upstream, of any method.
+    pub hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl StatefulUpstream {
+    /// Whether the upstream still holds this session.
+    pub fn is_live(&self, id: &str) -> bool {
+        self.sessions.lock().unwrap().contains(id)
+    }
+
+    pub fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Start a [`StatefulUpstream`] and return it with its MCP URL.
+pub async fn spawn_stateful() -> (StatefulUpstream, String) {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use std::sync::atomic::Ordering;
+
+    async fn on_post(
+        State(up): State<StatefulUpstream>,
+        headers: HeaderMap,
+        body: axum::body::Bytes,
+    ) -> axum::response::Response {
+        up.hits.fetch_add(1, Ordering::SeqCst);
+        let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let id = req.get("id").cloned().unwrap_or_default();
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        if method == "initialize" {
+            // A client named "bad-session" gets an id the spec does not allow.
+            let bad = req["params"]["clientInfo"]["name"] == "bad-session";
+            let sid = if bad {
+                "not visible ascii".to_string()
+            } else {
+                format!("up-{}", up.next.fetch_add(1, Ordering::SeqCst))
+            };
+            up.sessions.lock().unwrap().insert(sid.clone());
+            let resp = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{
+                "protocolVersion": req["params"]["protocolVersion"],
+                "serverInfo": {"name": "stateful", "version": "0"}, "capabilities": {}}});
+            return (
+                [
+                    ("content-type", "application/json".to_string()),
+                    ("mcp-session-id", sid),
+                ],
+                serde_json::to_vec(&resp).unwrap(),
+            )
+                .into_response();
+        }
+        let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if !up.is_live(sid) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let resp = serde_json::json!({"jsonrpc":"2.0","id":id,
+            "result":{"echoed_method": method, "upstream_session": sid}});
+        (
+            [
+                ("content-type", "application/json".to_string()),
+                ("mcp-session-id", sid.to_string()),
+            ],
+            serde_json::to_vec(&resp).unwrap(),
+        )
+            .into_response()
+    }
+
+    async fn on_delete(State(up): State<StatefulUpstream>, headers: HeaderMap) -> StatusCode {
+        up.hits.fetch_add(1, Ordering::SeqCst);
+        let sid = headers.get("mcp-session-id").and_then(|v| v.to_str().ok());
+        match sid {
+            Some(sid) if up.sessions.lock().unwrap().remove(sid) => StatusCode::NO_CONTENT,
+            Some(_) => StatusCode::NOT_FOUND,
+            None => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    let up = StatefulUpstream::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/mcp", post(on_post).delete(on_delete))
+        .with_state(up.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (up, format!("http://{addr}/mcp"))
+}
+
+/// Start one gateway node in front of `upstream_url` for a single principal,
+/// signing sessions with `session_key`. Nodes built with the same key form one
+/// cluster.
+pub async fn start_node(upstream_url: &str, principal: &str, session_key: &[u8]) -> Harness {
+    let token = format!("token-{principal}");
+    let ctx = AuthContext {
+        tenant: TenantId::new("default").unwrap(),
+        principal: Principal::new(PrincipalId::new(principal), PrincipalKind::Pat),
+        upstream: "up".to_string(),
+        roles: Vec::new(),
+        attributes: std::collections::BTreeMap::new(),
+    };
+    let auth = Authenticator::with_static_context(&token, ctx);
+    let upstreams = UpstreamPool::from_config(&[UpstreamConfig {
+        name: "up".to_string(),
+        url: upstream_url.to_string(),
+    }])
+    .unwrap();
+    let gateway = Gateway::new(
+        auth,
+        upstreams,
+        SessionSigner::from_key(session_key.to_vec()),
+    );
+    let bind = reserve_port().await.to_string();
+    let security = SecurityPolicy::new(Vec::new(), Vec::new(), &bind);
+    let transport = HttpTransport::new(bind.clone(), "/mcp".to_string(), security);
+    tokio::spawn(async move {
+        let _ = transport.serve(gateway).await;
+    });
+    let client = reqwest::Client::new();
+    let gateway_url = format!("http://{bind}/mcp");
+    wait_listening(&gateway_url).await;
+    Harness {
+        gateway_url,
+        token,
+        client,
+    }
+}
+
+/// Wait until the gateway accepts connections, without sending a request the
+/// upstream would see (a stateful upstream counts every request).
+async fn wait_listening(url: &str) {
+    let addr = url
+        .trim_start_matches("http://")
+        .trim_end_matches("/mcp")
+        .to_string();
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("gateway did not start listening");
+}

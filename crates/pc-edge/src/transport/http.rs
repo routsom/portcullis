@@ -4,23 +4,34 @@
 //! (no `--no-auth`), origin-checked (DNS-rebinding defence), routed to the
 //! principal's upstream, and relayed - responses are streamed straight through,
 //! never buffered (CLAUDE.md §5 rows #1, #4).
+//!
+//! When the upstream keeps a session (`Mcp-Session-Id`), the client never sees
+//! its raw id. The edge wraps it in a signed session token bound to the tenant,
+//! principal, and upstream, hands that token out as the client's
+//! `Mcp-Session-Id`, and unwraps it on every later request. Any node holding
+//! the shared key can do this, so sessions need no affinity (§5 row #9). A
+//! token that fails to verify, or belongs to someone else, is answered with
+//! 404 (the spec's "unknown session") and never forwarded.
 
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use pc_proto_mcp::Message;
+use pc_proto_mcp::NegotiationOutcome;
 use tracing::{debug, info, warn};
 
-use crate::auth::Authenticator;
+use crate::auth::{AuthContext, Authenticator};
 use crate::error::Result;
 use crate::gateway::{self, Gateway};
 use crate::metrics::Outcome;
 use crate::security::{RequestHeaders, SecurityPolicy};
+use crate::session::SessionClaims;
+use crate::upstream::{SESSION_HEADER, upstream_session_id};
 
 use super::Transport;
 
@@ -56,7 +67,7 @@ impl Transport for HttpTransport {
             security: Arc::new(self.security),
         };
         let app = Router::new()
-            .route(&self.path, post(handle))
+            .route(&self.path, post(handle).delete(terminate))
             // Local-only metrics for a Prometheus scraper (Directive #8). Bind
             // the listener to a trusted interface if exposing metrics.
             .route("/metrics", get(metrics))
@@ -85,33 +96,168 @@ fn error_response(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(serde_json::json!({ "error": message }))).into_response()
 }
 
-#[allow(clippy::unused_async)] // handler signature is async by axum contract
-async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    // 1. Origin/Host/Sec-Fetch-Site hardening, before anything else looks at the
-    //    body.
+/// Why [`admit`] turned a request away.
+#[derive(Clone, Copy, Debug)]
+enum Rejection {
+    Forbidden,
+    Unauthorized,
+}
+
+impl IntoResponse for Rejection {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Forbidden => error_response(StatusCode::FORBIDDEN, "forbidden"),
+            Self::Unauthorized => unauthorized(),
+        }
+    }
+}
+
+/// Steps shared by every method on the MCP endpoint: origin/Host/
+/// Sec-Fetch-Site hardening before anything else looks at the request, then
+/// mandatory authentication.
+fn admit(state: &AppState, headers: &HeaderMap) -> std::result::Result<AuthContext, Rejection> {
     let rh = RequestHeaders {
-        host: header_str(&headers, header::HOST),
-        origin: header_str(&headers, header::ORIGIN),
+        host: header_str(headers, header::HOST),
+        origin: header_str(headers, header::ORIGIN),
         sec_fetch_site: headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
     };
     if state.security.check(rh).is_err() {
         debug!("request rejected by origin/host policy");
-        return error_response(StatusCode::FORBIDDEN, "forbidden");
+        return Err(Rejection::Forbidden);
     }
-
-    // 2. Mandatory authentication.
     let Some(token) =
-        header_str(&headers, header::AUTHORIZATION).and_then(Authenticator::parse_bearer)
+        header_str(headers, header::AUTHORIZATION).and_then(Authenticator::parse_bearer)
     else {
-        return unauthorized();
+        return Err(Rejection::Unauthorized);
     };
-    let Ok(ctx) = state.gateway.auth().authenticate(token) else {
-        return unauthorized();
+    state
+        .gateway
+        .auth()
+        .authenticate(token)
+        .map_err(|_| Rejection::Unauthorized)
+}
+
+/// Record an upstream failure: a breaker failure signal, an audit event, and
+/// the tenant's outcome counter.
+fn upstream_failed(
+    gw: &Gateway,
+    ctx: &AuthContext,
+    request_id: &str,
+    capability: Option<&pc_core::CapabilityId>,
+    method: &str,
+) {
+    gw.breaker_record(&ctx.upstream, false);
+    record_refusal(
+        gw,
+        ctx,
+        request_id,
+        capability,
+        method,
+        "deny:upstream_error",
+        Outcome::UpstreamError,
+    );
+}
+
+/// Record a request the edge refused or could not complete: an audit event
+/// (when audit is on) and the tenant's outcome counter.
+fn record_refusal(
+    gw: &Gateway,
+    ctx: &AuthContext,
+    request_id: &str,
+    capability: Option<&pc_core::CapabilityId>,
+    method: &str,
+    decision: &str,
+    outcome: Outcome,
+) {
+    if gw.has_audit() {
+        gw.audit(gateway::audit_event(
+            request_id, ctx, capability, method, decision,
+        ));
+    }
+    gw.record_outcome(ctx.tenant.as_str(), outcome);
+}
+
+/// The caller's session, if it presented one. `Err` means the header was
+/// present but is not a session this caller may resume: forged, tampered,
+/// minted by another cluster, or bound to another tenant, principal, or
+/// upstream. All of those look the same from outside.
+fn resume_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    ctx: &AuthContext,
+) -> std::result::Result<Option<SessionClaims>, ()> {
+    let Some(raw) = headers.get(SESSION_HEADER) else {
+        return Ok(None);
+    };
+    let token = raw.to_str().map_err(|_| ())?;
+    let claims = state.gateway.sessions().verify(token).map_err(|_| ())?;
+    if claims.is_bound_to(
+        ctx.tenant.as_str(),
+        ctx.principal.id.as_str(),
+        &ctx.upstream,
+    ) {
+        Ok(Some(claims))
+    } else {
+        Err(())
+    }
+}
+
+/// The `Mcp-Session-Id` to hand the client for this response: a fresh signed
+/// token when the upstream named a session, `None` when it did not. `Err` means
+/// the upstream sent a session id the edge will not carry; it is not relayed.
+fn client_session(
+    state: &AppState,
+    ctx: &AuthContext,
+    upstream: &reqwest::Response,
+    prior: Option<&SessionClaims>,
+    negotiated: Option<&NegotiationOutcome>,
+) -> std::result::Result<Option<HeaderValue>, ()> {
+    let Some(id) = upstream_session_id(upstream).map_err(|_| ())? else {
+        return Ok(None);
+    };
+    let protocol = negotiated.map_or_else(
+        || prior.map(|c| c.protocol.clone()).unwrap_or_default(),
+        |n| n.effective().as_str().to_string(),
+    );
+    let claims = SessionClaims {
+        tenant: ctx.tenant.as_str().to_string(),
+        principal: ctx.principal.id.as_str().to_string(),
+        upstream: ctx.upstream.clone(),
+        protocol,
+        cursor: prior.map(|c| c.cursor.clone()).unwrap_or_default(),
+        upstream_session: Some(id),
+    };
+    HeaderValue::from_str(&state.gateway.sessions().mint(&claims))
+        .map(Some)
+        .map_err(|_| ())
+}
+
+#[allow(clippy::unused_async)] // handler signature is async by axum contract
+async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    // 1-2. Origin hardening and mandatory authentication.
+    let ctx = match admit(&state, &headers) {
+        Ok(ctx) => ctx,
+        Err(rejection) => return rejection.into_response(),
     };
 
     // 3. Parse just enough to route and negotiate; payload stays raw.
     let Ok(msg) = Message::parse(&body) else {
         return error_response(StatusCode::BAD_REQUEST, "malformed frame");
+    };
+
+    // 3b. Recover the upstream session from a verified, caller-bound token.
+    let Ok(session) = resume_session(&state, &headers, &ctx) else {
+        debug!("unknown or foreign session token");
+        record_refusal(
+            &state.gateway,
+            &ctx,
+            &request_id(&msg),
+            None,
+            msg.method().unwrap_or("<response>"),
+            "deny:unknown_session",
+            Outcome::Denied,
+        );
+        return error_response(StatusCode::NOT_FOUND, "unknown session");
     };
 
     // 4. Version negotiation (initialize only).
@@ -148,8 +294,20 @@ async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
 
     // 8. Relay to the principal's upstream and stream the response back.
     let accept = header_str(&headers, header::ACCEPT);
-    match gw.upstreams().forward(&ctx.upstream, body, accept).await {
+    let upstream_session = session.as_ref().and_then(|c| c.upstream_session.as_deref());
+    match gw
+        .upstreams()
+        .forward(&ctx.upstream, body, accept, upstream_session)
+        .await
+    {
         Ok(resp) => {
+            let Ok(session_header) =
+                client_session(&state, &ctx, &resp, session.as_ref(), negotiated.as_ref())
+            else {
+                warn!(upstream = %ctx.upstream, "upstream sent an invalid session id");
+                upstream_failed(gw, &ctx, &request_id, cap_ref, &method);
+                return error_response(StatusCode::BAD_GATEWAY, "invalid upstream session");
+            };
             // Treat upstream 5xx as a breaker failure signal.
             let success = !resp.status().is_server_error();
             gw.breaker_record(&ctx.upstream, success);
@@ -170,21 +328,11 @@ async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
                     "allow",
                 ));
             }
-            relay(resp, negotiated.as_ref())
+            relay(resp, negotiated.as_ref(), session_header)
         }
         Err(e) => {
             warn!(error = %e, "upstream request failed");
-            gw.breaker_record(&ctx.upstream, false);
-            gw.record_outcome(ctx.tenant.as_str(), Outcome::UpstreamError);
-            if gw.has_audit() {
-                gw.audit(gateway::audit_event(
-                    &request_id,
-                    &ctx,
-                    cap_ref,
-                    &method,
-                    "deny:upstream_error",
-                ));
-            }
+            upstream_failed(gw, &ctx, &request_id, cap_ref, &method);
             error_response(StatusCode::BAD_GATEWAY, "upstream error")
         }
     }
@@ -264,11 +412,68 @@ fn request_id(msg: &Message) -> String {
     }
 }
 
+/// End a session (Streamable HTTP `DELETE`). The upstream's own session, if
+/// any, is ended through the edge; the edge's token is stateless and cannot be
+/// revoked, so a session the upstream never had cannot be ended and gets 405.
+#[allow(clippy::unused_async)] // handler signature is async by axum contract
+async fn terminate(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let ctx = match admit(&state, &headers) {
+        Ok(ctx) => ctx,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let gw = &state.gateway;
+    let audit = |decision: &str| {
+        if gw.has_audit() {
+            gw.audit(gateway::audit_event(
+                &format!("req-{}", gateway::now_ms()),
+                &ctx,
+                None,
+                "session/terminate",
+                decision,
+            ));
+        }
+    };
+    let session = match resume_session(&state, &headers, &ctx) {
+        Ok(Some(claims)) => claims,
+        Ok(None) => {
+            return error_response(StatusCode::BAD_REQUEST, "missing session");
+        }
+        Err(()) => {
+            audit("deny:unknown_session");
+            gw.record_outcome(ctx.tenant.as_str(), Outcome::Denied);
+            return error_response(StatusCode::NOT_FOUND, "unknown session");
+        }
+    };
+    let Some(upstream_session) = session.upstream_session.as_deref() else {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "session cannot be ended");
+    };
+    match gw
+        .upstreams()
+        .terminate(&ctx.upstream, upstream_session)
+        .await
+    {
+        Ok(resp) => {
+            audit("allow");
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            status.into_response()
+        }
+        Err(e) => {
+            warn!(error = %e, "upstream session termination failed");
+            audit("deny:upstream_error");
+            gw.record_outcome(ctx.tenant.as_str(), Outcome::UpstreamError);
+            error_response(StatusCode::BAD_GATEWAY, "upstream error")
+        }
+    }
+}
+
 /// Turn an upstream reqwest response into a streamed axum response, preserving
-/// status and content-type and annotating the negotiated protocol revision.
+/// status and content-type, annotating the negotiated protocol revision, and
+/// attaching the client's session token when there is one.
 fn relay(
     resp: reqwest::Response,
     negotiated: Option<&pc_proto_mcp::NegotiationOutcome>,
+    session: Option<HeaderValue>,
 ) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = resp
@@ -283,6 +488,9 @@ fn relay(
         .header(header::CONTENT_TYPE, content_type);
     if let Some(outcome) = negotiated {
         builder = builder.header("x-portcullis-protocol", outcome.effective().as_str());
+    }
+    if let Some(token) = session {
+        builder = builder.header(SESSION_HEADER, token);
     }
     // Stream upstream bytes straight through without buffering.
     let body = Body::from_stream(resp.bytes_stream());

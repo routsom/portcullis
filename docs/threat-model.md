@@ -31,6 +31,7 @@ this model.
 | Entry point            | Auth                         | Notes |
 |------------------------|------------------------------|-------|
 | HTTP `POST {path}`     | mandatory bearer (PAT)       | Origin/Host/Sec-Fetch-Site checked first. |
+| HTTP `DELETE {path}`   | mandatory bearer (PAT)       | Ends the caller's own upstream session; same checks as `POST`. |
 | stdio                  | configured principal binding | Local pipe; bound to an explicit principal, not anonymous. |
 
 There is no unauthenticated path and no `--no-auth` (§5 row #4).
@@ -64,6 +65,28 @@ There is no unauthenticated path and no `--no-auth` (§5 row #4).
      tampering or a wrong key is rejected. Tokens carry no secret, so signing
      (integrity) suffices in M0; an AEAD is the upgrade path if sensitive data is
      ever added. Verified by `crates/pc-edge/src/session.rs` tests.
+
+5a. **Upstream session hijack or swap through the edge.** A stateful upstream
+    names a session in `Mcp-Session-Id`. A client that could choose the value
+    the edge forwards could ride another principal's upstream session.
+   - *Mitigation*: the client never supplies the upstream id. The edge carries
+     it inside its signed token, bound to tenant, principal, and upstream, and
+     forwards only the id from a token that verifies *and* is bound to the
+     caller. Anything else (raw upstream ids, tampered tokens, another cluster's
+     tokens, another principal's tokens) is answered 404 and nothing reaches the
+     upstream. `DELETE` follows the same rule, so one principal cannot end
+     another's session. Verified by `crates/pc-edge/tests/sessions.rs`.
+   - *Upstream-controlled input*: the id the upstream sends is checked before it
+     is carried: visible ASCII only (the spec's rule), at most 512 bytes. A bad
+     id is not relayed; the request fails with 502 and counts as an upstream
+     failure for the breaker.
+   - *Disclosure*: the token is signed, not encrypted, so the caller can read
+     the upstream id inside its own token. That id is a routing handle, not a
+     credential: the upstream authenticates every request on its own. Switch
+     the token to an AEAD before any secret is placed in it.
+   - *Residual*: tokens are stateless and cannot be revoked by the edge. Ending
+     a session relies on the upstream forgetting it; a token for a session the
+     upstream has ended gets the upstream's own 404.
 
 6. **Malformed/oversized frames.**
    - *Mitigation*: parsing never panics on arbitrary input (property-tested in
