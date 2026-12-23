@@ -93,14 +93,9 @@ impl Matcher {
         {
             return false;
         }
-        if !self
-            .attributes
+        self.attributes
             .iter()
             .all(|p| p.is_satisfied(req.attributes))
-        {
-            return false;
-        }
-        true
     }
 }
 
