@@ -55,6 +55,17 @@ secret_env = "PORTCULLIS_SESSION_SECRET"
 name = "echo"
 url = "http://127.0.0.1:9090/mcp"
 
+# An upstream that needs a credential is brokered: the edge sends its calls to
+# the broker process, which owns the URL and the credential (ADR-0006,
+# examples/broker.toml). The edge never holds the credential.
+# [[upstream]]
+# name = "github"
+# brokered = true
+#
+# [broker]
+# url = "http://127.0.0.1:8090"
+# key_env = "PORTCULLIS_BROKER_KEY"
+
 # ---------------------------------------------------------------------------
 # Authorization policy (M2). Ordered, fail-closed RBAC/ABAC rules. Absent means
 # allow-all once authenticated. First matching rule wins; no match = deny.

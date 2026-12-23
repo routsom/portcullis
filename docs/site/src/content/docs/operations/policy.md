@@ -27,3 +27,23 @@ Decisions are explainable (which rule, and why) for the audit log and future
 `policy test` tooling, and cached on the full authorization inputs so repeated
 decisions stay off the critical path. Roles and attributes come from each
 principal's `[[auth.tokens]]` entry.
+
+## What a denied call returns
+
+A denied JSON-RPC request gets a JSON-RPC error with its own id and HTTP 200,
+the way an upstream answers, so the MCP client keeps its session and the agent
+sees the refusal:
+
+```json
+{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"denied by policy"}}
+```
+
+| Code | Meaning |
+|---|---|
+| `-32001` | denied by policy |
+| `-32002` | rate limit exceeded (retry later) |
+| `-32003` | upstream circuit open (retry later) |
+
+The rule's `reason` goes to the audit log, not to the client. A denied
+notification, which expects no answer, gets the HTTP status (`403`, `429` or
+`503`).

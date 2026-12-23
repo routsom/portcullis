@@ -48,8 +48,8 @@ answers each failure with a mechanism backed by a test (see the
 
 | | Capability |
 |---|---|
-| **Transport** | stdio + Streamable HTTP; mandatory auth (no `--no-auth`); DNS-rebinding hardening; HTTP-upstream passthrough with streaming relay |
-| **Contain** | encrypted secret broker (Argon2id + XChaCha20-Poly1305); short-lived scoped credential tokens; fail-closed egress allowlist; **IMDS blackhole**; Linux sandbox (namespaces/seccomp/landlock, CI-verified) |
+| **Transport** | stdio + Streamable HTTP; mandatory auth (no `--no-auth`); DNS-rebinding hardening; HTTP-upstream passthrough with streaming relay; stateful upstream sessions carried in signed, caller-bound tokens |
+| **Contain** | credential **broker process** in the upstream path, so the edge never holds a credential (static headers and OAuth refresh tokens with rotation); encrypted secret store (Argon2id + XChaCha20-Poly1305); short-lived scoped credential tokens; fail-closed egress allowlist; **IMDS blackhole**; Linux sandbox (namespaces/seccomp/landlock, CI-verified) |
 | **Decide** | ordered RBAC/ABAC policy engine + decision cache; token-bucket rate limits; per-upstream circuit breakers; **hash-chained signed audit log** |
 | **Trust** | content-addressed manifests; rug-pull quarantine; tool-poisoning scanner with corpus |
 | **Translate** | OpenAPI → capability table (load-time); capability facade with honest token accounting |
@@ -90,6 +90,8 @@ portcullis doctor     --config portcullis.toml   # health checks
 portcullis config explain --config portcullis.toml   # effective config + provenance
 portcullis catalog scan   --file tools.json      # scan an MCP tool list for poisoning
 portcullis translate openapi --file api.json --find "get a pet"   # OpenAPI → tools + token report
+portcullis broker     --config broker.toml       # run the credential broker
+portcullis secret put --config broker.toml NAME  # store a secret (value on stdin)
 ```
 
 ## Architecture

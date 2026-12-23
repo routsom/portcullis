@@ -32,6 +32,8 @@ hex = { workspace = true }
 getrandom = { workspace = true }
 
 [dev-dependencies]
+pc-broker = { workspace = true }
+zeroize = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net"] }
 toml = { workspace = true }
 reqwest = { workspace = true }

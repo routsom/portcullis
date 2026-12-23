@@ -15,5 +15,7 @@
 pub mod frame;
 pub mod version;
 
-pub use frame::{Id, Message, MessageError, Notification, Request, Response};
+pub use frame::{
+    Id, Message, MessageError, Notification, Request, Response, error_code, error_response,
+};
 pub use version::{NegotiationOutcome, ProtocolVersion, SUPPORTED_VERSIONS};

@@ -5,7 +5,9 @@
 //! - It never executes tool logic and cannot spawn a process. There is no
 //!   `std::process` import here, enforced by `xtask deny-imports` (Directive #1,
 //!   §5 row #5).
-//! - It holds no upstream credentials; it only relays (Directive #2).
+//! - It holds no upstream credentials; it only relays (Directive #2). An
+//!   upstream that needs one is reached through the broker process, which
+//!   attaches it (ADR-0006).
 
 pub mod auth;
 pub mod breaker;
@@ -38,7 +40,8 @@ use upstream::UpstreamPool;
 /// environment variables the config names (Directive #2).
 pub fn build_gateway(config: &GatewayConfig) -> Result<Gateway> {
     let auth = Authenticator::from_config(&config.auth)?;
-    let upstreams = UpstreamPool::from_config(&config.upstream)?;
+    let broker = build_broker_link(config)?;
+    let upstreams = UpstreamPool::with_broker(&config.upstream, broker.as_ref())?;
     let sessions = build_session_signer(config)?;
     let mut gateway = Gateway::new(auth, upstreams, sessions);
 
@@ -73,6 +76,18 @@ pub fn build_gateway(config: &GatewayConfig) -> Result<Gateway> {
         gateway = gateway.with_audit(gateway::AuditSink::spawn(log));
     }
     Ok(gateway)
+}
+
+/// The broker link, if configured. The key is read from the environment; it
+/// authenticates the edge to the broker and is not an upstream credential.
+fn build_broker_link(config: &GatewayConfig) -> Result<Option<upstream::BrokerLink>> {
+    let Some(link) = &config.broker else {
+        return Ok(None);
+    };
+    let key = std::env::var(&link.key_env).map_err(|_| {
+        EdgeError::Config(format!("broker key env var {:?} is not set", link.key_env))
+    })?;
+    upstream::BrokerLink::new(&link.url, &key).map(Some)
 }
 
 fn build_session_signer(config: &GatewayConfig) -> Result<SessionSigner> {
@@ -143,6 +158,7 @@ pub async fn serve(config: GatewayConfig) -> Result<()> {
 
 fn stdio_context(stdio: &config::StdioListenerConfig, gateway: &Gateway) -> Result<AuthContext> {
     if gateway.upstreams().url(&stdio.upstream).is_none() {
+        // Unknown name; brokered and direct upstreams both resolve to a URL.
         return Err(EdgeError::UnknownUpstream(stdio.upstream.clone()));
     }
     let tenant = TenantId::new(stdio.tenant.clone())

@@ -99,7 +99,13 @@ pub fn explain(loaded: &Loaded) -> anyhow::Result<()> {
     }
 
     for up in &cfg.upstream {
-        println!("upstream[{}]       = {:?} (file)", up.name, up.url);
+        match &up.url {
+            Some(url) => println!("upstream[{}]       = {url:?} (file)", up.name),
+            None => println!("upstream[{}]       = via broker (file)", up.name),
+        }
+    }
+    if let Some(broker) = &cfg.broker {
+        println!("broker.url         = {:?} (file)", broker.url);
     }
 
     // Secret provenance: report whether each named env var is present, never the
@@ -122,6 +128,14 @@ pub fn explain(loaded: &Loaded) -> anyhow::Result<()> {
             );
         }
         None => println!("session secret    = ephemeral (single-node only)"),
+    }
+    if let Some(broker) = &cfg.broker {
+        let present = std::env::var(&broker.key_env).is_ok();
+        println!(
+            "broker key        <- env {} ({})",
+            broker.key_env,
+            if present { "set (redacted)" } else { "MISSING" }
+        );
     }
 
     Ok(())
