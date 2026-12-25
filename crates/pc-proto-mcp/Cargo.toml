@@ -12,7 +12,6 @@ description = "MCP wire codec and protocol-version negotiation. Isolated so a sp
 workspace = true
 
 [dependencies]
-pc-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
