@@ -23,10 +23,7 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [dependencies]
-pc-core = { workspace = true }
-serde = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
 
 # Linux-only isolation backends. Absent on other platforms, where the runner
 # reports `Unsupported` (see `isolate::unsupported`).

@@ -32,14 +32,11 @@ pc-core = { path = "crates/pc-core", version = "0.0.0" }
 pc-proto-mcp = { path = "crates/pc-proto-mcp", version = "0.0.0" }
 pc-edge = { path = "crates/pc-edge", version = "0.0.0" }
 pc-broker = { path = "crates/pc-broker", version = "0.0.0" }
-pc-runner = { path = "crates/pc-runner", version = "0.0.0" }
 pc-policy = { path = "crates/pc-policy", version = "0.0.0" }
 pc-audit = { path = "crates/pc-audit", version = "0.0.0" }
 pc-catalog = { path = "crates/pc-catalog", version = "0.0.0" }
 pc-proto-openapi = { path = "crates/pc-proto-openapi", version = "0.0.0" }
 pc-facade = { path = "crates/pc-facade", version = "0.0.0" }
-pc-state = { path = "crates/pc-state", version = "0.0.0" }
-pc-conformance = { path = "crates/pc-conformance", version = "0.0.0" }
 
 # serde / encoding
 serde = { version = "1", features = ["derive"] }
@@ -73,7 +70,6 @@ reqwest = { version = "0.12", default-features = false, features = [
     "charset",
 ] }
 bytes = "1"
-futures = "0.3"
 
 # crypto (signing only in M0; no secrets brokered yet - Directive #2)
 blake3 = "1"
